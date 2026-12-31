@@ -199,15 +199,15 @@ def preflight():
 
 def activities():
     text = shell("dumpsys activity activities | grep -E "
-                 "'[rR]esumedActivity|Hist #.*googlequicksearchbox| Intent .*GOOGLE_SEARCH' "
-                 "| cut -c1-240", timeout=1.5)
+                 "'[rR]esumedActivity|Hist #.*googlequicksearchbox| Intent .*GOOGLE_SEARCH'",
+                 timeout=1.5)
     return parse_activities(text)
 
 
 def parse_activities(text):
     # Match ActivityRecord identity, not the transient overlay/window token.
     current = None
-    old, searches = set(), set()
+    old, searches = set(), {}
     record = None
     for line in text.splitlines():
         m = re.search(r"ActivityRecord\{(\S+) u\d+ (\S+) t(\d+)", line)
@@ -217,7 +217,9 @@ def parse_activities(text):
         elif m and "resumedactivity" in line.lower() and not current:
             current = m.groups()
         elif record and GOOGLE + ".GOOGLE_SEARCH" in line:
-            searches.add(record)
+            # Compare opaque result identifiers in memory only.
+            options = re.search(r"ga_query_options=([^&\s}]+)", line)
+            searches[record] = options[1] if options else None
     return current, old, searches
 
 
@@ -228,29 +230,42 @@ def clean(s):
 def label(artist, title):
     artist, title = clean(artist), clean(title)
     title = re.sub(r"^" + re.escape(artist) + r"(?:\s*[-–—:|]\s*|\s+)", "", title, flags=re.I)
+    title = re.sub(r"\s+[-–—|]\s*" + re.escape(artist) + r"$", "", title, flags=re.I)
     return f"{artist} — {title}" if artist and title else title or artist
 
 
-def metadata(lines, query):
+def metadata(lines):
     for i, line in enumerate(lines):
         m = re.match(r"^Song by (.+?)(?:\s*[‧•·]\s*.*)?$", line, re.I)
         if m and i:
             title = lines[i-1]
             if title not in ("Search Results", "Videos", "Overview"):
                 return label(m[1], title)
-    # Use a video title only when its credited artist also appears in the query.
+    for i, line in enumerate(lines[:-1]):
+        if line == "Artist" and "Search Results" in lines[:i]:
+            start = lines.index("Search Results") + 1
+            if start < i and any(x.startswith("Artist ") for x in lines[start:i]):
+                title = lines[start]
+                if title not in ("Videos", "Overview") and len(title) < 100:
+                    return label(lines[i+1], title)
+
+
+def video_title(lines, query):
+    # Cards may expose [title, YouTube, channel] or [title, YouTube · channel].
     for i, line in enumerate(lines):
-        if "youtube" not in line.lower() or not i:
+        if not i or not re.match(r"^YouTube(?:$|\s*[·‧•])", line, re.I):
             continue
         title = lines[i-1]
-        credit = re.search(r"YouTube\s*[·‧•]\s*(.+)", line, re.I)
-        if not credit:
+        if (title.endswith(("…", "...")) or title in ("Videos", "YouTube")
+                or re.search(r"\bviews?\b|ago$|YouTube|^\d+:\d+", title, re.I)):
             continue
-        artist = credit[1].split(" · ")[0].removesuffix(" - Topic").strip()
-        if not artist or artist.casefold() not in query.casefold():
-            continue
-        title = re.sub(r"\s*[-–—]\s*" + re.escape(artist) + "$", "", title, flags=re.I)
-        if not title.endswith(("…", "...")) and title not in ("Videos", "YouTube"):
+        credit = re.split(r"[·‧•]", line)
+        artist = credit[1] if len(credit) > 1 else next(iter(lines[i+1:i+2]), "")
+        artist = artist.strip().removesuffix(" - Topic")
+        parts = re.split(r"\s+[-–—]\s+", title, maxsplit=1)
+        if len(parts) == 2 and query.casefold().startswith(parts[1].casefold() + " "):
+            return label(parts[1], parts[0])
+        if artist and query.casefold().startswith(artist.casefold() + " "):
             return label(artist, title)
 
 
@@ -282,11 +297,11 @@ def sheet(lines):
         raise RuntimeError("no match")
 
 
-def recognize(reader, sender, before, previous):
+def recognize(reader, sender, before, previous, old_queries):
     deadline = time.monotonic() + 34
     task = None
     interrupted = 0
-    result_id = fallback = None
+    result_id = fallback = video = None
     while time.monotonic() < deadline:
         if not sender.is_alive():
             raise RuntimeError("USB audio stream ended early")
@@ -300,6 +315,7 @@ def recognize(reader, sender, before, previous):
         except sp.TimeoutExpired:
             continue
         if not current or current[1].startswith("com.android.systemui/"):
+            interrupted = 0
             continue
         token, component, tid = current
         if component.startswith(GOOGLE + "/") and component.endswith("SoundSearchActivity"):
@@ -318,19 +334,22 @@ def recognize(reader, sender, before, previous):
                 raise RuntimeError("no fresh result (search dismissed or interrupted)")
             continue
         interrupted = 0
+        if searches[token] and searches[token] in old_queries:
+            raise RuntimeError("unchanged search query; repeat not confirmed")
         if token != result_id:
-            result_id, fallback = token, None
+            result_id, fallback, video = token, None, None
             ready_by = time.monotonic() + 3
             status("Reading song details…")
         query = clean(ui.get("query", ""))
         if query and query.casefold() != previous.casefold():
-            match = metadata(lines, query)
+            match = metadata(lines)
             if match:
                 return match
+            video = video_title(lines, query) or video
             fallback = query
         if time.monotonic() >= ready_by:
             if fallback:
-                return fallback
+                return video or fallback
             raise RuntimeError("no fresh song query")
     raise RuntimeError("Song Search timed out")
 
@@ -342,14 +361,14 @@ def search(clip):
     status("Starting USB audio…")
     with capture(clip) as read, receiver() as (conn, reader):
         previous = clean(json.loads(reader.readline()).get("query", ""))
-        _, before, _ = activities()
+        _, before, old = activities()
         stop = threading.Event()
         sender = threading.Thread(target=pump, args=(conn, read, clip, prefix, stop), daemon=True)
         sender.start()
         try:
             status("Listening…")
             shell("am", "start", "-a", GOOGLE + ".MUSIC_SEARCH")
-            return recognize(reader, sender, before, previous)
+            return recognize(reader, sender, before, previous, set(old.values()))
         finally:
             stop.set()
             with contextlib.suppress(OSError):
