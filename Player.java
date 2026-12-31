@@ -90,6 +90,10 @@ public final class Player extends Instrumentation {
 
     private void keypad(Socket socket, DataInputStream in, OutputStream out) throws IOException {
         UiAutomation ui = getUiAutomation(UiAutomation.FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES);
+        AccessibilityServiceInfo info = ui.getServiceInfo();
+        info.flags |= AccessibilityServiceInfo.FLAG_INCLUDE_NOT_IMPORTANT_VIEWS
+                | AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS;
+        ui.setServiceInfo(info);
         AccessibilityNodeInfo view = pad(ui);
         if (view == null) { out.write('V'); return; }
         AccessibilityNodeInfo entry = find(view, "pinEntry");
