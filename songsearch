@@ -136,6 +136,7 @@ def focus():
 
 
 def recognize(sender):
+    previous = focus()
     launch = shell("am", "start", "-W", "-a", GOOGLE + ".MUSIC_SEARCH")
     if "Error" in launch or "Exception" in launch:
         raise RuntimeError(launch)
@@ -147,15 +148,20 @@ def recognize(sender):
         current = focus()
         if "SoundSearchActivity" in current:
             listening = True
+        elif listening and current == previous:
+            # Cancellation can bring back the preceding search result.
+            raise RuntimeError("Song Search returned to the previous screen")
         elif listening and GOOGLE in current:
             xml = adb("exec-out", "uiautomator", "dump", "/dev/tty", timeout=10)
             if "</hierarchy>" not in xml:
                 continue
-            tree = ET.fromstring(xml[:xml.index("</hierarchy>") + 12])
+            tree = ET.fromstring(xml.partition("</hierarchy>")[0] + "</hierarchy>")
             for node in tree.iter("node"):
                 if node.get("resource-id") == GOOGLE + ":id/googleapp_srp_search_box_text":
                     query = node.get("text", "").strip()
                     if query:
+                        if "com.sec.android.app.launcher/" in previous and focus() == current:
+                            shell("input", "keyevent", "KEYCODE_HOME")
                         return query
         elif listening and "null" not in current:
             raise RuntimeError("Google Song Search closed or interrupted")
@@ -188,9 +194,10 @@ def search(clip):
 def main():
     parser = argparse.ArgumentParser(description="Identify Fedora audio on the USB-connected M31")
     group = parser.add_mutually_exclusive_group()
-    group.add_argument("--last", type=int, choices=range(1, 16), metavar="SECONDS")
+    group.add_argument("--last", type=int, choices=range(1, 16), metavar="SECONDS",
+                       help="identify the previous 1–15 seconds from the running buffer")
     group.add_argument("--buffer", action="store_true", help="keep 15s of output in RAM until stopped or logout")
-    group.add_argument("--stop-buffer", action="store_true")
+    group.add_argument("--stop-buffer", action="store_true", help="stop monitoring and discard history")
     group.add_argument("--daemon", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     ROOT.mkdir(mode=0o700, exist_ok=True)
