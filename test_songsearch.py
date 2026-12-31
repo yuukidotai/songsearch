@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import runpy
 import subprocess
+import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
@@ -18,10 +19,14 @@ card = {"query": "Wonder Girls Tell Me", "lines": ["Tell Me", "Song by Wonder Gi
 class SearchTests(unittest.TestCase):
     def test_notification_escapes_markup_not_quotes(self):
         main = cli["main"]
-        with patch.dict(main.__globals__, phone=lambda _: contextlib.nullcontext(),
-                        search=lambda _: """C'd — "BGM" <live> & more""",
-                        status=lambda *_: None), patch("sys.argv", ["songsearch"]), \
-                patch("subprocess.run") as send, contextlib.redirect_stdout(io.StringIO()):
+        with (
+            tempfile.TemporaryDirectory() as root,
+            patch.dict(main.__globals__, ROOT=Path(root), phone=lambda _: contextlib.nullcontext(),
+                       search=lambda _: """C'd — "BGM" <live> & more""", status=lambda *_: None),
+            patch("sys.argv", ["songsearch"]),
+            patch("subprocess.run") as send,
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
             main()
         self.assertEqual(send.call_args.args[0][-1], """C'd — "BGM" &lt;live&gt; &amp; more""")
 
