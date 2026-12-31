@@ -100,23 +100,13 @@ public final class Player extends Instrumentation {
             // Still require a visible, empty PIN pad before accepting anything.
         }
         AccessibilityNodeInfo view = pad(ui);
-        if (view == null) {
-            AccessibilityNodeInfo root = ui.getRootInActiveWindow();
-            if (!getTargetContext().getSystemService(KeyguardManager.class).isDeviceLocked()) out.write('L');
-            else if (root == null) out.write('N');
-            else if (!"com.android.systemui".equals(String.valueOf(root.getPackageName()))) out.write('P');
-            else if (find(root, "pinEntry") != null) out.write('I');
-            else out.write('V');
-            return;
-        }
+        if (view == null) { out.write('V'); return; }
         AccessibilityNodeInfo entry = find(view, "pinEntry");
         if (entry == null || !entry.isPassword() || !android.text.TextUtils.isEmpty(entry.getText())) {
             out.write('E');
             return;
         }
-        AccessibilityNodeInfo enter = find(view, "key_enter_text");
-        if (enter != null && !enter.isClickable()) enter = enter.getParent();
-        if (enter == null || !enter.isClickable()) { out.write('K'); return; }
+        if (find(view, "key_enter_text") == null) { out.write('K'); return; }
         for (int i = 0; i < 10; i++) {
             AccessibilityNodeInfo key = find(view, "key" + i);
             if (key == null || !key.isClickable()) { out.write('D'); return; }
@@ -132,7 +122,7 @@ public final class Player extends Instrumentation {
                 if (socket.isClosed() || !click(find(pad(ui), "key" + (char)d))) return;
             }
             // A bound node cannot deliver Enter to a newly foregrounded app.
-            if (pad(ui) != null) click(enter);
+            click(find(pad(ui), "key_enter_text"));
         } finally {
             Arrays.fill(digits, (byte)0);
         }
