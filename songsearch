@@ -207,7 +207,7 @@ def activities():
 def parse_activities(text):
     # Match ActivityRecord identity, not the transient overlay/window token.
     current = None
-    old, searches = set(), {}
+    old, searches = set(), set()
     record = None
     for line in text.splitlines():
         m = re.search(r"ActivityRecord\{(\S+) u\d+ (\S+) t(\d+)", line)
@@ -217,9 +217,7 @@ def parse_activities(text):
         elif m and "resumedactivity" in line.lower() and not current:
             current = m.groups()
         elif record and GOOGLE + ".GOOGLE_SEARCH" in line:
-            # Compare opaque result identifiers in memory only.
-            options = re.search(r"ga_query_options=([^&\s}]+)", line)
-            searches[record] = options[1] if options else None
+            searches.add(record)
     return current, old, searches
 
 
@@ -295,7 +293,7 @@ def sheet(lines):
         raise RuntimeError("no match")
 
 
-def recognize(reader, sender, before, previous, old_queries):
+def recognize(reader, sender, before):
     deadline = time.monotonic() + 34
     launch_deadline = time.monotonic() + 6
     task = None
@@ -335,8 +333,6 @@ def recognize(reader, sender, before, previous, old_queries):
                 raise RuntimeError("no fresh result (search dismissed or interrupted)")
             continue
         interrupted = 0
-        if searches[token] and searches[token] in old_queries:
-            raise RuntimeError("unchanged search query; repeat not confirmed")
         if token != result_id:
             result_id, fallback, video = token, None, None
             ready_by = time.monotonic() + 3
@@ -344,7 +340,7 @@ def recognize(reader, sender, before, previous, old_queries):
             # The UI sample predates the activity check; wait for a fresh one.
             continue
         query = clean(ui.get("query", ""))
-        if query and query.casefold() != previous.casefold():
+        if query:
             if fallback != query:
                 video = None
             match = metadata(lines)
@@ -370,8 +366,8 @@ def search(clip):
             prefix = b""
     status("Starting USB audio…")
     with capture(clip) as read, receiver() as (conn, reader):
-        previous = clean(json.loads(reader.readline()).get("query", ""))
-        initial, before, old = activities()
+        reader.readline()  # Discard the pre-launch UI snapshot.
+        initial, before, _ = activities()
         if initial:
             before.add(initial[0])
         stop = threading.Event()
@@ -382,7 +378,7 @@ def search(clip):
             launch = shell("am", "start", "-a", GOOGLE + ".MUSIC_SEARCH")
             if "Error:" in launch or "Exception" in launch:
                 raise RuntimeError("Google Song Search failed to launch")
-            return recognize(reader, sender, before, previous, set(old.values()))
+            return recognize(reader, sender, before)
         finally:
             stop.set()
             with contextlib.suppress(OSError):

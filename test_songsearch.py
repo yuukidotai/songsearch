@@ -15,14 +15,14 @@ card = {"query": "Wonder Girls Tell Me", "lines": ["Tell Me", "Song by Wonder Gi
 
 
 class SearchTests(unittest.TestCase):
-    def replay(self, frames, old=(), previous="", queries=()):
+    def replay(self, frames, old=()):
         packets = io.BytesIO(b"".join(json.dumps(ui).encode() + b"\n" for _, ui in frames))
-        activities = [a if isinstance(a, Exception) else (a, set(), {"b2": "options"})
+        activities = [a if isinstance(a, Exception) else (a, set(), {"b2"})
                       for a, _ in frames]
         recognize = cli["recognize"]
         with patch.dict(recognize.__globals__, activities=Mock(side_effect=activities),
                         status=lambda *_: None):
-            return recognize(packets, Mock(), set(old), previous, queries)
+            return recognize(packets, Mock(), set(old))
 
     def test_back_stack(self):
         for old in [result, ("b2", result[1], "9")]:
@@ -30,10 +30,9 @@ class SearchTests(unittest.TestCase):
                 self.replay([(listen, {})] + [(old, card)] * 3, old=["b2"])
 
     def test_same_query_on_new_activity(self):
-        with self.assertRaisesRegex(RuntimeError, "unchanged"):
-            self.replay([(listen, {}), (result, card)], queries=["options"])
-        with self.assertRaisesRegex(RuntimeError, "disconnected"):
-            self.replay([(listen, {}), (result, card), (result, card)], previous=card["query"])
+        frames = [(listen, {}), (result, card), (result, card)]
+        for _ in range(2):
+            self.assertEqual(self.replay(frames, old=["previous"]), "Wonder Girls — Tell Me")
 
     def test_transitions_and_skeleton(self):
         frames = [(listen, {}), (None, {}), (("c3", "com.android.systemui/.Dialog", "1"), {}),
@@ -62,4 +61,4 @@ class SearchTests(unittest.TestCase):
           * Hist #0: ActivityRecord{{b2 u0 {result[1]} t10}}
             Intent {{ act={google}.GOOGLE_SEARCH dat=ga:/data?ga_query_options=abc cmp=x }}
           * Hist #1: ActivityRecord{{a1 u0 {listen[1]} t10}}"""
-        self.assertEqual(cli["parse_activities"](text), (result, {"a1", "b2"}, {"b2": "abc"}))
+        self.assertEqual(cli["parse_activities"](text), (result, {"a1", "b2"}, {"b2"}))
