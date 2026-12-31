@@ -34,11 +34,7 @@ public final class Player extends Service {
     }
 
     private void play(int port, String token) {
-        AudioManager audio = getSystemService(AudioManager.class);
-        final int music = AudioManager.STREAM_MUSIC;
-        int old = audio.getStreamVolume(music);
         AudioTrack track = null;
-        boolean changed = false;
         try (Socket socket = active) {
             socket.connect(new InetSocketAddress("127.0.0.1", port), 3000);
             socket.setSoTimeout(5000);
@@ -57,10 +53,8 @@ public final class Player extends Service {
                 .setBufferSizeInBytes(Math.max(38400, AudioTrack.getMinBufferSize(48000,
                     AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT)))
                 .build();
-            if (old != 1) {
-                audio.setStreamVolume(music, 1, 0);
-                changed = true;
-            }
+            // Leave device volumes alone, even if scrcpy changes the audio route.
+            track.setVolume(0.12f);
             track.play();
             socket.getOutputStream().write(1);
             while (true) {
@@ -73,8 +67,6 @@ public final class Player extends Service {
             Log.w("Songsearch", "USB session ended", e);
         } finally {
             if (track != null) track.release();
-            if (changed && audio.getStreamVolume(music) == 1)
-                audio.setStreamVolume(music, old, 0);
             stopSelf();
         }
     }
