@@ -1,44 +1,79 @@
 package in.petalbit.songsearch;
 
 import android.app.*;
-import android.content.Intent;
 import android.media.*;
-import android.os.IBinder;
+import android.os.Bundle;
+import android.os.SystemClock;
 import android.util.Log;
+import android.view.accessibility.AccessibilityNodeInfo;
+import org.json.*;
 import java.io.*;
 import java.net.*;
 import java.nio.charset.StandardCharsets;
 
-public final class Player extends Service {
-    private volatile Socket active;
+public final class Player extends Instrumentation {
+    private static final String GOOGLE = "com.google.android.googlequicksearchbox";
+    private Bundle args;
 
-    public IBinder onBind(Intent intent) { return null; }
-
-    public int onStartCommand(Intent intent, int flags, int id) {
-        NotificationManager nm = getSystemService(NotificationManager.class);
-        nm.createNotificationChannel(new NotificationChannel("usb", "USB audio",
-                NotificationManager.IMPORTANCE_LOW));
-        startForeground(1, new Notification.Builder(this, "usb")
-                .setSmallIcon(android.R.drawable.ic_media_play)
-                .setContentTitle("Songsearch · Fedora audio")
-                .setOngoing(true).build());
-        int port = intent.getIntExtra("port", -1);
-        String token = intent.getStringExtra("token");
-        if (active == null && port > 0 && token != null) {
-            active = new Socket();
-            new Thread(() -> play(port, token), "usb-pcm").start();
-        } else if (active == null) {
-            stopSelf();
-        }
-        return START_NOT_STICKY;
+    public void onCreate(Bundle args) {
+        this.args = args;
+        start();
     }
 
-    private void play(int port, String token) {
+    private void collect(AccessibilityNodeInfo node, JSONObject state, JSONArray lines,
+                         int depth) throws JSONException {
+        if (node == null || depth > 45 || lines.length() >= 110) return;
+        String id = node.getViewIdResourceName();
+        if (id != null && id.contains("account")) return;
+        if (node.isVisibleToUser() && GOOGLE.contentEquals(String.valueOf(node.getPackageName()))) {
+            CharSequence text = node.getText();
+            if (text == null) text = node.getContentDescription();
+            if (text != null && text.length() > 0 && text.length() < 500) {
+                String value = text.toString().trim();
+                if ((GOOGLE + ":id/googleapp_srp_search_box_text").equals(id)) {
+                    state.put("query", value);
+                } else if (value.equalsIgnoreCase("Recent Song Searches")) {
+                    state.put("history", true);
+                } else if (!state.has("history")) {
+                    lines.put(value);
+                }
+            }
+        }
+        for (int i = 0; i < node.getChildCount() && !state.has("history"); i++) {
+            collect(node.getChild(i), state, lines, depth + 1);
+        }
+    }
+
+    private void observe(UiAutomation ui, Socket socket) {
+        try {
+            OutputStream out = socket.getOutputStream();
+            while (!socket.isClosed()) {
+                JSONObject state = new JSONObject();
+                JSONArray lines = new JSONArray();
+                AccessibilityNodeInfo root = ui.getRootInActiveWindow();
+                if (root != null && GOOGLE.equals(String.valueOf(root.getPackageName()))) {
+                    collect(root, state, lines, 0);
+                    state.put("lines", lines);
+                }
+                out.write((state.toString() + "\n").getBytes(StandardCharsets.UTF_8));
+                SystemClock.sleep(260);
+            }
+        } catch (IOException closed) {
+            // Desktop closed the session.
+        } catch (Exception e) {
+            Log.w("Songsearch", "Observer stopped", e);
+        }
+    }
+
+    public void onStart() {
         AudioTrack track = null;
-        try (Socket socket = active) {
+        try (Socket socket = new Socket()) {
+            int port = Integer.parseInt(args.getString("port"));
+            String token = args.getString("token");
             socket.connect(new InetSocketAddress("127.0.0.1", port), 3000);
             socket.setSoTimeout(5000);
-            socket.getOutputStream().write((token + "\n").getBytes(StandardCharsets.US_ASCII));
+            OutputStream out = socket.getOutputStream();
+            out.write((token + "\n").getBytes(StandardCharsets.US_ASCII));
             DataInputStream in = new DataInputStream(socket.getInputStream());
             byte[] chunk = new byte[3840]; // 20 ms signed little-endian stereo
             in.readFully(chunk);
@@ -56,7 +91,9 @@ public final class Player extends Service {
             // Leave device volumes alone, even if scrcpy changes the audio route.
             track.setVolume(0.12f);
             track.play();
-            socket.getOutputStream().write(1);
+            UiAutomation ui = getUiAutomation(UiAutomation.FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES);
+            out.write(1);
+            new Thread(() -> observe(ui, socket), "song-ui").start();
             while (true) {
                 if (track.write(chunk, 0, chunk.length) != chunk.length) break;
                 in.readFully(chunk);
@@ -67,12 +104,7 @@ public final class Player extends Service {
             Log.w("Songsearch", "USB session ended", e);
         } finally {
             if (track != null) track.release();
-            stopSelf();
+            finish(Activity.RESULT_OK, new Bundle());
         }
-    }
-
-    public void onDestroy() {
-        if (active != null) try { active.close(); } catch (IOException ignored) {}
-        super.onDestroy();
     }
 }
