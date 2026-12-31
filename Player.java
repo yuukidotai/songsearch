@@ -95,7 +95,15 @@ public final class Player extends Instrumentation {
                 | AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS;
         ui.setServiceInfo(info);
         AccessibilityNodeInfo view = pad(ui);
-        if (view == null) { out.write('V'); return; }
+        if (view == null) {
+            AccessibilityNodeInfo root = ui.getRootInActiveWindow();
+            if (!getTargetContext().getSystemService(KeyguardManager.class).isDeviceLocked()) out.write('L');
+            else if (root == null) out.write('N');
+            else if (!"com.android.systemui".equals(String.valueOf(root.getPackageName()))) out.write('P');
+            else if (find(root, "pinEntry") != null) out.write('I');
+            else out.write('V');
+            return;
+        }
         AccessibilityNodeInfo entry = find(view, "pinEntry");
         if (entry == null || !entry.isPassword() || !android.text.TextUtils.isEmpty(entry.getText())) {
             out.write('E');
