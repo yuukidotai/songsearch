@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 import argparse
+from collections import deque
 import contextlib
 import fcntl
 import html
 import os
 from pathlib import Path
-import re
 import secrets
 import select
 import signal
@@ -55,20 +55,18 @@ def monitor():
 
 def buffer():
     # Only this opt-in process keeps history. No audio files are written.
-    history = bytearray()
+    history = deque(maxlen=15 * RATE // FRAME)
     path = ROOT / "history.sock"
     path.unlink(missing_ok=True)
     with socket.socket(socket.AF_UNIX) as listener, monitor() as stream:
         listener.bind(str(path))
         listener.listen()
         while data := stream.read(FRAME):
-            history.extend(data)
-            if len(history) > RATE * 15:
-                del history[:FRAME]
+            history.append(data)
             if select.select([listener], [], [], 0)[0]:
                 with listener.accept()[0] as client, contextlib.suppress(OSError):
                     client.settimeout(1)
-                    client.sendall(history)
+                    client.sendall(b"".join(history))
 
 
 def recent(seconds):
@@ -199,7 +197,9 @@ def main():
     if args.daemon:
         return buffer()
     if args.buffer:
+        options = ["--setenv=SONGSEARCH_SINK"] if os.getenv("SONGSEARCH_SINK") else []
         print(run("systemd-run", "--user", "--collect", "--unit=" + UNIT,
+                  "--property=PartOf=graphical-session.target", *options,
                   str(Path(__file__).resolve()), "--daemon"))
         return
     if args.stop_buffer:
@@ -207,7 +207,10 @@ def main():
         (ROOT / "history.sock").unlink(missing_ok=True)
         return
     with (ROOT / "lock").open("w") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RuntimeError("Another song search is running")
         clip = recent(args.last) if args.last else None
         result = search(clip)
         print(result)
