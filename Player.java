@@ -90,15 +90,18 @@ public final class Player extends Instrumentation {
     private void keypad(Socket socket, DataInputStream in, OutputStream out) throws IOException {
         UiAutomation ui = getUiAutomation(UiAutomation.FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES);
         AccessibilityNodeInfo view = pad(ui);
+        if (view == null) { out.write('V'); return; }
         AccessibilityNodeInfo entry = find(view, "pinEntry");
-        if (entry == null || !entry.isPassword() || !android.text.TextUtils.isEmpty(entry.getText()))
+        if (entry == null || !entry.isPassword() || !android.text.TextUtils.isEmpty(entry.getText())) {
+            out.write('E');
             return;
+        }
         AccessibilityNodeInfo enter = find(view, "key_enter_text");
         if (enter != null && !enter.isClickable()) enter = enter.getParent();
-        if (enter == null || !enter.isClickable()) return;
+        if (enter == null || !enter.isClickable()) { out.write('K'); return; }
         for (int i = 0; i < 10; i++) {
             AccessibilityNodeInfo key = find(view, "key" + i);
-            if (key == null || !key.isClickable()) return;
+            if (key == null || !key.isClickable()) { out.write('D'); return; }
         }
         out.write("PINPAD\n".getBytes(StandardCharsets.US_ASCII));
         int size = in.readUnsignedByte();

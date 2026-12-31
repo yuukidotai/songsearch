@@ -118,8 +118,11 @@ def receiver(keypad=False):
                     if reader.read(len(expected)) != expected:
                         raise RuntimeError("Unexpected receiver")
                     if keypad:
-                        if reader.readline() != b"PINPAD\n":
-                            raise RuntimeError("Couldn't confirm the M31 PIN pad; no PIN sent")
+                        reply = reader.readline()
+                        if reply != b"PINPAD\n":
+                            what = {b"V": "lock screen", b"E": "empty PIN field", b"K": "OK button",
+                                    b"D": "digit buttons"}.get(reply, "PIN pad")
+                            raise RuntimeError(f"Couldn't confirm M31 {what}; no PIN sent")
                         yield conn
                         return
                     conn.sendall(bytes(FRAME))
