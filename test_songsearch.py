@@ -15,6 +15,28 @@ card = {"query": "Wonder Girls Tell Me", "lines": ["Tell Me", "Song by Wonder Gi
 
 
 class SearchTests(unittest.TestCase):
+    def test_unlock_cleanup(self):
+        phone = cli["phone"]
+        shell = Mock(side_effect=["SM-M315F", "showing=true\ninteractiveState=INTERACTIVE_STATE_SLEEP",
+                                  "streamVolume:4", "", ""])
+        unlock = Mock()
+        with patch.dict(phone.__globals__, shell=shell, adb=Mock(return_value="device"),
+                        unlock_once=unlock, SERIAL="RZ8N70RKM0T"):
+            with self.assertRaises(KeyboardInterrupt), phone(True):
+                raise KeyboardInterrupt
+        unlock.assert_called_once_with()
+        shell.assert_called_with("input", "keyevent", "KEYCODE_SLEEP", timeout=3)
+
+    def test_leave_unlocked_phone_alone(self):
+        phone = cli["phone"]
+        shell = Mock(side_effect=["SM-M315F", "showing=false", "streamVolume:4"])
+        unlock = Mock()
+        with patch.dict(phone.__globals__, shell=shell, adb=Mock(return_value="device"),
+                        unlock_once=unlock, SERIAL="RZ8N70RKM0T"), phone(True):
+            pass
+        unlock.assert_not_called()
+        self.assertEqual(shell.call_count, 3)
+
     def replay(self, frames, old=()):
         packets = io.BytesIO(b"".join(json.dumps(ui).encode() + b"\n" for _, ui in frames))
         activities = [a if isinstance(a, Exception) else (a, set(), {"b2"})
