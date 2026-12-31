@@ -94,6 +94,11 @@ public final class Player extends Instrumentation {
         info.flags |= AccessibilityServiceInfo.FLAG_INCLUDE_NOT_IMPORTANT_VIEWS
                 | AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS;
         ui.setServiceInfo(info);
+        try {
+            ui.waitForIdle(250, 1500);
+        } catch (java.util.concurrent.TimeoutException busy) {
+            // Still require a visible, empty PIN pad before accepting anything.
+        }
         AccessibilityNodeInfo view = pad(ui);
         if (view == null) {
             AccessibilityNodeInfo root = ui.getRootInActiveWindow();
