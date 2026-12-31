@@ -4,8 +4,11 @@ from collections import deque
 import contextlib
 import fcntl
 import html
+import json
 import os
 from pathlib import Path
+import queue
+import re
 import secrets
 import select
 import signal
@@ -14,7 +17,6 @@ import subprocess as sp
 import sys
 import threading
 import time
-import xml.etree.ElementTree as ET
 
 SERIAL = os.getenv("SONGSEARCH_DEVICE", "RZ8N70RKM0T")
 APP = "in.petalbit.songsearch/.Player"
@@ -26,10 +28,10 @@ UNIT = "songsearch-buffer.service"
 
 
 def run(*cmd, timeout=8):
-    result = sp.run(cmd, stdout=sp.PIPE, stderr=sp.STDOUT, timeout=timeout)
+    result = sp.run(cmd, stdout=sp.PIPE, stderr=sp.PIPE, timeout=timeout)
     text = result.stdout.decode(errors="replace").strip()
     if result.returncode or text.startswith("Error:"):
-        raise RuntimeError(text or f"{cmd[0]} failed")
+        raise RuntimeError(result.stderr.decode(errors="replace").strip() or text or f"{cmd[0]} failed")
     return text
 
 
@@ -37,8 +39,13 @@ def adb(*args, timeout=8):
     return run("adb", "-s", SERIAL, *args, timeout=timeout)
 
 
-def shell(*args):
-    return adb("shell", *args)
+def shell(*args, timeout=8):
+    return adb("shell", *args, timeout=timeout)
+
+
+def status(text=""):
+    if sys.stderr.isatty():
+        print("\r\033[K" + text, file=sys.stderr, end="", flush=True)
 
 
 @contextlib.contextmanager
@@ -69,16 +76,18 @@ def buffer():
                     client.sendall(b"".join(history))
 
 
-def recent(seconds):
+def recent(seconds, optional=False):
     with socket.socket(socket.AF_UNIX) as client:
-        client.settimeout(3)
+        client.settimeout(.4 if optional else 3)
         try:
             client.connect(str(ROOT / "history.sock"))
         except (ConnectionRefusedError, FileNotFoundError):
+            if optional:
+                return b""
             raise RuntimeError("Start songsearch --buffer before the music plays.")
         with client.makefile("rb") as source:
             clip = source.read()[-seconds * RATE:]
-    if len(clip) < seconds * RATE:
+    if not optional and len(clip) < seconds * RATE:
         raise RuntimeError(f"Only {len(clip)/RATE:.1f}s buffered so far.")
     return clip
 
@@ -90,25 +99,35 @@ def receiver():
         server.listen()
         port = str(server.getsockname()[1])
         token = secrets.token_hex(24)
+        proc = None
         adb("reverse", "--no-rebind", "tcp:" + port, "tcp:" + port)
         try:
-            result = shell("am", "start-foreground-service", "-n", APP,
-                           "--ei", "port", port, "--es", "token", token)
-            if "Error" in result or "Exception" in result:
-                raise RuntimeError(result)
-            server.settimeout(6)
+            cmd = ["adb", "-s", SERIAL, "shell", "am", "instrument", "-w",
+                   "-e", "port", port, "-e", "token", token, APP]
+            proc = sp.Popen(cmd, stdout=sp.PIPE, stderr=sp.PIPE)
+            if not select.select([server], [], [], 6)[0]:
+                raise RuntimeError("Receiver not available. Check the installed Songsearch APK.")
             with server.accept()[0] as conn:
                 conn.settimeout(4)
                 expected = (token + "\n").encode()
-                if conn.recv(len(expected), socket.MSG_WAITALL) != expected:
-                    raise RuntimeError("Unexpected receiver")
-                conn.sendall(bytes(FRAME))
-                if conn.recv(1) != b"\1":
-                    raise RuntimeError("AudioTrack did not start")
-                yield conn
+                with conn.makefile("rb") as reader:
+                    if reader.read(len(expected)) != expected:
+                        raise RuntimeError("Unexpected receiver")
+                    conn.sendall(bytes(FRAME))
+                    if reader.read(1) != b"\1":
+                        raise RuntimeError("AudioTrack did not start")
+                    yield conn, reader
         finally:
+            if proc:
+                try:
+                    proc.communicate(timeout=1)
+                except sp.TimeoutExpired:
+                    with contextlib.suppress(Exception):
+                        shell("am", "force-stop", APP.split("/")[0], timeout=2)
+                    proc.kill()
+                    proc.communicate()
             with contextlib.suppress(Exception):
-                adb("reverse", "--remove", "tcp:" + port)
+                adb("reverse", "--remove", "tcp:" + port, timeout=2)
 
 
 def pump(conn, stream, clip, stop):
