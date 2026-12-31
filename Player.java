@@ -10,6 +10,8 @@ import org.json.*;
 import java.io.*;
 import java.net.*;
 import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
+import java.util.List;
 
 public final class Player extends Instrumentation {
     private static final String GOOGLE = "com.google.android.googlequicksearchbox";
@@ -65,6 +67,56 @@ public final class Player extends Instrumentation {
         }
     }
 
+    private AccessibilityNodeInfo find(AccessibilityNodeInfo root, String name) {
+        if (root == null || !"com.android.systemui".contentEquals(String.valueOf(root.getPackageName())))
+            return null;
+        List<AccessibilityNodeInfo> nodes = root.findAccessibilityNodeInfosByViewId(
+                "com.android.systemui:id/" + name);
+        if (nodes.size() != 1) return null;
+        AccessibilityNodeInfo n = nodes.get(0);
+        return n.isEnabled() && n.isVisibleToUser() ? n : null;
+    }
+
+    private AccessibilityNodeInfo pad(UiAutomation ui) {
+        if (!getTargetContext().getSystemService(KeyguardManager.class).isDeviceLocked()) return null;
+        return find(ui.getRootInActiveWindow(), "keyguard_pin_view");
+    }
+
+    private boolean click(AccessibilityNodeInfo node) {
+        return node != null && node.refresh() && node.isClickable() && node.isVisibleToUser()
+                && node.performAction(AccessibilityNodeInfo.ACTION_CLICK);
+    }
+
+    private void keypad(Socket socket, DataInputStream in, OutputStream out) throws IOException {
+        UiAutomation ui = getUiAutomation(UiAutomation.FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES);
+        AccessibilityNodeInfo view = pad(ui);
+        AccessibilityNodeInfo entry = find(view, "pinEntry");
+        if (entry == null || !entry.isPassword() || !android.text.TextUtils.isEmpty(entry.getText()))
+            return;
+        AccessibilityNodeInfo enter = find(view, "key_enter_text");
+        if (enter != null && !enter.isClickable()) enter = enter.getParent();
+        if (enter == null || !enter.isClickable()) return;
+        for (int i = 0; i < 10; i++) {
+            AccessibilityNodeInfo key = find(view, "key" + i);
+            if (key == null || !key.isClickable()) return;
+        }
+        out.write("PINPAD\n".getBytes(StandardCharsets.US_ASCII));
+        int size = in.readUnsignedByte();
+        if (size < 4 || size > 16) return;
+        byte[] digits = new byte[size];
+        try {
+            in.readFully(digits);
+            for (byte d : digits) if (d < '0' || d > '9') return;
+            for (byte d : digits) {
+                if (socket.isClosed() || !click(find(pad(ui), "key" + (char)d))) return;
+            }
+            // A bound node cannot deliver Enter to a newly foregrounded app.
+            if (pad(ui) != null) click(enter);
+        } finally {
+            Arrays.fill(digits, (byte)0);
+        }
+    }
+
     public void onStart() {
         AudioTrack track = null;
         try (Socket socket = new Socket()) {
@@ -75,6 +127,10 @@ public final class Player extends Instrumentation {
             OutputStream out = socket.getOutputStream();
             out.write((token + "\n").getBytes(StandardCharsets.US_ASCII));
             DataInputStream in = new DataInputStream(socket.getInputStream());
+            if ("yes".equals(args.getString("keypad"))) {
+                keypad(socket, in, out);
+                return;
+            }
             byte[] chunk = new byte[3840]; // 20 ms signed little-endian stereo
             in.readFully(chunk);
             track = new AudioTrack.Builder()
