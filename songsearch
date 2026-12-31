@@ -515,7 +515,7 @@ def main():
             else:
                 print("songsearch: cover unavailable", file=sys.stderr)
         with contextlib.suppress(OSError, sp.TimeoutExpired):
-            sp.run([*notify, "Song Search", html.escape(result)], timeout=3)
+            sp.run([*notify, "--", "Song Search", html.escape(result, quote=False)], timeout=3)
 
 
 if __name__ == "__main__":
