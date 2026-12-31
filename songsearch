@@ -130,65 +130,58 @@ def receiver():
                 adb("reverse", "--remove", "tcp:" + port, timeout=2)
 
 
-def pump(conn, stream, clip, stop):
+@contextlib.contextmanager
+def capture(clip):
+    # Capture during cold startup rather than losing the start of a short reel.
+    if clip:
+        yield lambda: None
+        return
+    frames = queue.Queue(maxsize=200)
+    with monitor() as stream:
+        def read():
+            while data := stream.read(FRAME):
+                if frames.full():
+                    with contextlib.suppress(queue.Empty):
+                        frames.get_nowait()
+                frames.put_nowait(data)
+
+        thread = threading.Thread(target=read, daemon=True)
+        thread.start()
+        yield lambda: frames.get(timeout=2)
+
+
+def pump(conn, read, clip, prefix, stop):
     pos = 0
-    deadline = time.monotonic()
+    recorded = clip or prefix
+    deadline = last_sound = time.monotonic()
+    warned = False
     while not stop.is_set():
-        if clip:
-            data = clip[pos:pos + FRAME]
-            pos = (pos + FRAME) % len(clip)
-        else:
-            data = stream.read(FRAME)
-        if not data:
-            break
         try:
+            if pos < len(recorded):
+                data = recorded[pos:pos + FRAME]
+                pos += FRAME
+                if clip and pos >= len(clip):
+                    pos = 0
+            else:
+                data = read()
             conn.sendall(data)
-        except OSError:
+        except (OSError, queue.Empty):
             break
-        if clip:
-            deadline += 0.02
-            stop.wait(max(0, deadline - time.monotonic()))
+        if max(map(abs, memoryview(data).cast("h"))) > 8:
+            last_sound = time.monotonic()
+        elif not warned and time.monotonic() - last_sound >= 2:
+            status()
+            print("songsearch: warning: 2 seconds of silence on the PC output", file=sys.stderr)
+            warned = True
+        deadline += .02
+        stop.wait(max(0, deadline - time.monotonic()))
 
 
-def focus():
-    return shell("dumpsys window | grep -m1 mCurrentFocus")
-
-
-def recognize(sender):
-    previous = focus()
-    launch = shell("am", "start", "-W", "-a", GOOGLE + ".MUSIC_SEARCH")
-    if "Error" in launch or "Exception" in launch:
-        raise RuntimeError(launch)
-    deadline = time.monotonic() + 34
-    listening = False
-    while time.monotonic() < deadline:
-        if not sender.is_alive():
-            raise RuntimeError("USB audio stream ended early")
-        current = focus()
-        if "SoundSearchActivity" in current:
-            listening = True
-        elif listening and current == previous:
-            # Cancellation can bring back the preceding search result.
-            raise RuntimeError("Song Search returned to the previous screen")
-        elif listening and GOOGLE in current:
-            xml = adb("exec-out", "uiautomator", "dump", "/dev/tty", timeout=10)
-            if "</hierarchy>" not in xml:
-                continue
-            tree = ET.fromstring(xml.partition("</hierarchy>")[0] + "</hierarchy>")
-            for node in tree.iter("node"):
-                if node.get("resource-id") == GOOGLE + ":id/googleapp_srp_search_box_text":
-                    query = node.get("text", "").strip()
-                    if query:
-                        if "com.sec.android.app.launcher/" in previous and focus() == current:
-                            shell("input", "keyevent", "KEYCODE_HOME")
-                        return query
-        elif listening and "null" not in current:
-            raise RuntimeError("Google Song Search closed or interrupted")
-        time.sleep(.45)
-    raise RuntimeError("No confirmed song result from Google")
-
-
-def search(clip):
+def preflight():
+    if adb("get-state", timeout=3) != "device":
+        raise RuntimeError("M31 not online")
+    if SERIAL == "RZ8N70RKM0T" and shell("getprop ro.product.model") != "SM-M315F":
+        raise RuntimeError("Expected Samsung SM-M315F")
     policy = shell("dumpsys window policy")
     if "showing=true" in policy or "INTERACTIVE_STATE_SLEEP" in policy:
         shell("input", "keyevent", "KEYCODE_WAKEUP")
@@ -199,15 +192,173 @@ def search(clip):
             time.sleep(1)
         else:
             raise RuntimeError("M31 is locked")
-    with receiver() as conn, (contextlib.nullcontext() if clip else monitor()) as stream:
+    audio = shell("dumpsys audio | grep -A8 'STREAM_MUSIC:' | head -9")
+    if re.search(r"Muted(?: Internally)?: true|streamVolume:\s*0\b", audio):
+        raise RuntimeError("Unmute the M31 and raise its media volume")
+
+
+def activities():
+    text = shell("dumpsys activity activities | grep -E "
+                 "'[rR]esumedActivity|Hist #.*googlequicksearchbox| Intent .*GOOGLE_SEARCH' "
+                 "| cut -c1-240", timeout=1.5)
+    return parse_activities(text)
+
+
+def parse_activities(text):
+    # Match ActivityRecord identity, not the transient overlay/window token.
+    current = None
+    old, searches = set(), set()
+    record = None
+    for line in text.splitlines():
+        m = re.search(r"ActivityRecord\{(\S+) u\d+ (\S+) t(\d+)", line)
+        if m and "Hist #" in line:
+            record = m[1]
+            old.add(record)
+        elif m and "resumedactivity" in line.lower() and not current:
+            current = m.groups()
+        elif record and GOOGLE + ".GOOGLE_SEARCH" in line:
+            searches.add(record)
+    return current, old, searches
+
+
+def clean(s):
+    return " ".join(s.replace("\u200b", "").split())
+
+
+def label(artist, title):
+    artist, title = clean(artist), clean(title)
+    title = re.sub(r"^" + re.escape(artist) + r"(?:\s*[-–—:|]\s*|\s+)", "", title, flags=re.I)
+    return f"{artist} — {title}" if artist and title else title or artist
+
+
+def metadata(lines, query):
+    for i, line in enumerate(lines):
+        m = re.match(r"^Song by (.+?)(?:\s*[‧•·]\s*.*)?$", line, re.I)
+        if m and i:
+            title = lines[i-1]
+            if title not in ("Search Results", "Videos", "Overview"):
+                return label(m[1], title)
+    # Use a video title only when its credited artist also appears in the query.
+    for i, line in enumerate(lines):
+        if "youtube" not in line.lower() or not i:
+            continue
+        title = lines[i-1]
+        credit = re.search(r"YouTube\s*[·‧•]\s*(.+)", line, re.I)
+        if not credit:
+            continue
+        artist = credit[1].split(" · ")[0].removesuffix(" - Topic").strip()
+        if not artist or artist.casefold() not in query.casefold():
+            continue
+        title = re.sub(r"\s*[-–—]\s*" + re.escape(artist) + "$", "", title, flags=re.I)
+        if not title.endswith(("…", "...")) and title not in ("Videos", "YouTube"):
+            return label(artist, title)
+
+
+class Candidates(RuntimeError):
+    pass
+
+
+def sheet(lines):
+    if any(s.casefold() == "no matched song" for s in lines):
+        raise RuntimeError("no match")
+    percent = re.compile(r"(\d{1,3})\s*%\s*match\b", re.I)
+    rows, fields = [], []
+    for line in lines:
+        match = percent.search(line)
+        if match:
+            prefix = line[:match.start()].strip(", ·")
+            pair = prefix.rsplit(", ", 1) if prefix else fields[-2:]
+            if pair:
+                name = label(pair[1], pair[0]) if len(pair) == 2 else pair[0]
+                row = f"{match[1]}%  {name}"
+                if row not in rows:
+                    rows.append(row)
+            fields.clear()
+        elif line not in ("Close", "Results", "Show more", "Back"):
+            fields.append(line)
+    if rows:
+        raise Candidates("possible matches (unconfirmed):\n  " + "\n  ".join(rows[:3]))
+    if any(s.lower().startswith("try again") for s in lines):
+        raise RuntimeError("no match")
+
+
+def recognize(reader, sender, before, previous):
+    deadline = time.monotonic() + 34
+    task = None
+    interrupted = 0
+    result_id = fallback = None
+    while time.monotonic() < deadline:
+        if not sender.is_alive():
+            raise RuntimeError("USB audio stream ended early")
+        packet = reader.readline()
+        if not packet:
+            raise RuntimeError("Android receiver disconnected")
+        ui = json.loads(packet)
+        lines = [clean(x) for x in ui.get("lines", []) if x.strip()]
+        try:
+            current, _, searches = activities()
+        except sp.TimeoutExpired:
+            continue
+        if not current or current[1].startswith("com.android.systemui/"):
+            continue
+        token, component, tid = current
+        if component.startswith(GOOGLE + "/") and component.endswith("SoundSearchActivity"):
+            task = tid
+            interrupted = 0
+            sheet(lines)
+            for line in lines:
+                if line.startswith(("Listening", "Keep going", "Almost there")):
+                    status(line)
+            continue
+        if not task:
+            continue
+        if tid != task or token in before or token not in searches:
+            interrupted += 1
+            if interrupted >= 3:
+                raise RuntimeError("no fresh result (search dismissed or interrupted)")
+            continue
+        interrupted = 0
+        if token != result_id:
+            result_id, fallback = token, None
+            ready_by = time.monotonic() + 3
+            status("Reading song details…")
+        query = clean(ui.get("query", ""))
+        if query and query.casefold() != previous.casefold():
+            match = metadata(lines, query)
+            if match:
+                return match
+            fallback = query
+        if time.monotonic() >= ready_by:
+            if fallback:
+                return fallback
+            raise RuntimeError("no fresh song query")
+    raise RuntimeError("Song Search timed out")
+
+
+def search(clip):
+    status("Checking M31…")
+    preflight()
+    prefix = b"" if clip else recent(2, optional=True)
+    status("Starting USB audio…")
+    with capture(clip) as read, receiver() as (conn, reader):
+        previous = clean(json.loads(reader.readline()).get("query", ""))
+        _, before, _ = activities()
         stop = threading.Event()
-        sender = threading.Thread(target=pump, args=(conn, stream, clip, stop), daemon=True)
+        sender = threading.Thread(target=pump, args=(conn, read, clip, prefix, stop), daemon=True)
         sender.start()
         try:
-            return recognize(sender)
+            status("Listening…")
+            shell("am", "start", "-a", GOOGLE + ".MUSIC_SEARCH")
+            return recognize(reader, sender, before, previous)
         finally:
             stop.set()
-            sender.join(timeout=1)
+            with contextlib.suppress(OSError):
+                conn.shutdown(socket.SHUT_RDWR)
+            sender.join(timeout=.25)
+            with contextlib.suppress(Exception):
+                current, _, _ = activities()
+                if current and current[1].startswith(GOOGLE + "/"):
+                    shell("input", "keyevent", "KEYCODE_HOME", timeout=2)
 
 
 def main():
@@ -224,9 +375,10 @@ def main():
         return buffer()
     if args.buffer:
         options = ["--setenv=SONGSEARCH_SINK"] if os.getenv("SONGSEARCH_SINK") else []
-        print(run("systemd-run", "--user", "--collect", "--unit=" + UNIT,
-                  "--property=PartOf=graphical-session.target", *options,
-                  str(Path(__file__).resolve()), "--daemon"))
+        run("systemd-run", "--user", "--collect", "--unit=" + UNIT,
+            "--property=PartOf=graphical-session.target", *options,
+            str(Path(__file__).resolve()), "--daemon")
+        print("Buffering 15 seconds in RAM; live searches include 2 seconds of pre-roll.", file=sys.stderr)
         return
     if args.stop_buffer:
         run("systemctl", "--user", "stop", UNIT)
@@ -238,7 +390,10 @@ def main():
         except BlockingIOError:
             raise RuntimeError("Another song search is running")
         clip = recent(args.last) if args.last else None
-        result = search(clip)
+        try:
+            result = search(clip)
+        finally:
+            status()
         print(result)
         with contextlib.suppress(OSError, sp.TimeoutExpired):
             sp.run(["notify-send", "Song Search", html.escape(result)], timeout=3)
@@ -248,5 +403,8 @@ if __name__ == "__main__":
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
     try:
         main()
-    except (OSError, RuntimeError, sp.TimeoutExpired, ET.ParseError) as e:
+    except KeyboardInterrupt:
+        print("songsearch: cancelled", file=sys.stderr)
+        sys.exit(130)
+    except (OSError, RuntimeError, sp.TimeoutExpired, json.JSONDecodeError) as e:
         sys.exit(f"songsearch: {e}")
