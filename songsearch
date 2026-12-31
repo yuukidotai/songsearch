@@ -199,7 +199,7 @@ def preflight():
 
 def activities():
     text = shell("dumpsys activity activities | grep -E "
-                 "'[rR]esumedActivity|Hist #.*googlequicksearchbox| Intent .*GOOGLE_SEARCH'",
+                 "'[rR]esumedActivity|Hist #.*googlequicksearchbox| Intent .*GOOGLE_SEARCH' || :",
                  timeout=1.5)
     return parse_activities(text)
 
@@ -260,17 +260,15 @@ def video_title(lines, query):
                 or re.search(r"\bviews?\b|ago$|YouTube|^\d+:\d+", title, re.I)):
             continue
         credit = re.split(r"[·‧•]", line)
-        artist = credit[1] if len(credit) > 1 else next(iter(lines[i+1:i+2]), "")
+        artist = credit[1] if len(credit) > 1 else (lines[i+1] if i+1 < len(lines) else "")
         artist = artist.strip().removesuffix(" - Topic")
         parts = re.split(r"\s+[-–—]\s+", title, maxsplit=1)
         if len(parts) == 2 and query.casefold().startswith(parts[1].casefold() + " "):
             return label(parts[1], parts[0])
+        if len(parts) == 2 and query.casefold().startswith(parts[0].casefold() + " "):
+            return label(parts[0], parts[1])
         if artist and query.casefold().startswith(artist.casefold() + " "):
             return label(artist, title)
-
-
-class Candidates(RuntimeError):
-    pass
 
 
 def sheet(lines):
@@ -292,13 +290,14 @@ def sheet(lines):
         elif line not in ("Close", "Results", "Show more", "Back"):
             fields.append(line)
     if rows:
-        raise Candidates("possible matches (unconfirmed):\n  " + "\n  ".join(rows[:3]))
+        raise RuntimeError("possible matches (unconfirmed):\n  " + "\n  ".join(rows[:3]))
     if any(s.lower().startswith("try again") for s in lines):
         raise RuntimeError("no match")
 
 
 def recognize(reader, sender, before, previous, old_queries):
     deadline = time.monotonic() + 34
+    launch_deadline = time.monotonic() + 6
     task = None
     interrupted = 0
     result_id = fallback = video = None
@@ -314,6 +313,8 @@ def recognize(reader, sender, before, previous, old_queries):
             current, _, searches = activities()
         except sp.TimeoutExpired:
             continue
+        if not task and time.monotonic() > launch_deadline:
+            raise RuntimeError("Google Song Search did not open")
         if not current or current[1].startswith("com.android.systemui/"):
             interrupted = 0
             continue
@@ -340,8 +341,12 @@ def recognize(reader, sender, before, previous, old_queries):
             result_id, fallback, video = token, None, None
             ready_by = time.monotonic() + 3
             status("Reading song details…")
+            # The UI sample predates the activity check; wait for a fresh one.
+            continue
         query = clean(ui.get("query", ""))
         if query and query.casefold() != previous.casefold():
+            if fallback != query:
+                video = None
             match = metadata(lines)
             if match:
                 return match
@@ -357,17 +362,26 @@ def recognize(reader, sender, before, previous, old_queries):
 def search(clip):
     status("Checking M31…")
     preflight()
-    prefix = b"" if clip else recent(2, optional=True)
+    prefix = b""
+    if not clip:
+        with contextlib.suppress(TimeoutError):
+            prefix = recent(2, optional=True)
+        if prefix and max(map(abs, memoryview(prefix).cast("h"))) <= 8:
+            prefix = b""
     status("Starting USB audio…")
     with capture(clip) as read, receiver() as (conn, reader):
         previous = clean(json.loads(reader.readline()).get("query", ""))
-        _, before, old = activities()
+        initial, before, old = activities()
+        if initial:
+            before.add(initial[0])
         stop = threading.Event()
         sender = threading.Thread(target=pump, args=(conn, read, clip, prefix, stop), daemon=True)
         sender.start()
         try:
             status("Listening…")
-            shell("am", "start", "-a", GOOGLE + ".MUSIC_SEARCH")
+            launch = shell("am", "start", "-a", GOOGLE + ".MUSIC_SEARCH")
+            if "Error:" in launch or "Exception" in launch:
+                raise RuntimeError("Google Song Search failed to launch")
             return recognize(reader, sender, before, previous, set(old.values()))
         finally:
             stop.set()
