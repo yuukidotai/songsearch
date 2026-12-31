@@ -1,6 +1,7 @@
 package in.petalbit.songsearch;
 
 import android.app.*;
+import android.accessibilityservice.AccessibilityServiceInfo;
 import android.media.*;
 import android.os.Bundle;
 import android.os.SystemClock;
