@@ -3,6 +3,7 @@ import argparse
 from collections import deque
 import contextlib
 import fcntl
+import hashlib
 import html
 import json
 import os
@@ -17,6 +18,8 @@ import subprocess as sp
 import sys
 import threading
 import time
+from urllib.parse import urlencode
+from urllib.request import urlopen
 
 SERIAL = os.getenv("SONGSEARCH_DEVICE", "RZ8N70RKM0T")
 APP = "in.petalbit.songsearch/.Player"
@@ -390,8 +393,40 @@ def search(clip):
                     shell("input", "keyevent", "KEYCODE_HOME", timeout=2)
 
 
+def artwork(result):
+    def key(text):
+        return re.sub(r"[\W_]+", "", text.casefold())
+
+    artist, _, title = result.partition(" — ")
+    path = ROOT / (hashlib.sha256(result.encode()).hexdigest() + ".jpg")
+    if path.is_file():
+        return path
+    query = urlencode({"term": result.replace(" — ", " "), "entity": "song", "limit": 5})
+    with urlopen("https://itunes.apple.com/search?" + query, timeout=3) as resp:
+        records = json.load(resp)["results"]
+    for item in records:
+        who, track = item.get("artistName", ""), item.get("trackName", "")
+        if not who or not track:
+            continue
+        if title:
+            if (key(who), key(track)) != (key(artist), key(title)):
+                continue
+        elif key(who + track) != key(result):
+            continue
+        url = item.get("artworkUrl100", "")
+        if not re.match(r"https://[\w.-]+\.mzstatic\.com/image/", url):
+            continue
+        with urlopen(url, timeout=3) as resp:
+            image = resp.read(1_000_000)
+        if image.startswith(b"\xff\xd8") and image.endswith(b"\xff\xd9"):
+            path.write_bytes(image)
+            return path
+
+
 def main():
     parser = argparse.ArgumentParser(description="Identify Fedora audio on the USB-connected M31")
+    parser.add_argument("--art", action="store_true",
+                        help="look up cover art on Apple Music for the desktop notification")
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--last", type=int, choices=range(1, 16), metavar="SECONDS",
                        help="identify the previous 1–15 seconds from the running buffer")
@@ -423,9 +458,18 @@ def main():
             result = search(clip)
         finally:
             status()
-        print(result)
+        print(result, flush=True)
+        notify = ["notify-send"]
+        if args.art:
+            cover = None
+            with contextlib.suppress(OSError, ValueError, KeyError, TypeError):
+                cover = artwork(result)
+            if cover:
+                notify.extend(["--icon", str(cover)])
+            else:
+                print("songsearch: cover unavailable", file=sys.stderr)
         with contextlib.suppress(OSError, sp.TimeoutExpired):
-            sp.run(["notify-send", "Song Search", html.escape(result)], timeout=3)
+            sp.run([*notify, "Song Search", html.escape(result)], timeout=3)
 
 
 if __name__ == "__main__":
