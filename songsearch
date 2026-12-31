@@ -96,7 +96,7 @@ def recent(seconds, optional=False):
 
 
 @contextlib.contextmanager
-def receiver():
+def receiver(keypad=False):
     with socket.socket() as server:
         server.bind(("127.0.0.1", 0))
         server.listen()
@@ -106,7 +106,8 @@ def receiver():
         adb("reverse", "--no-rebind", "tcp:" + port, "tcp:" + port)
         try:
             cmd = ["adb", "-s", SERIAL, "shell", "am", "instrument", "-w",
-                   "-e", "port", port, "-e", "token", token, APP]
+                   "-e", "port", port, "-e", "token", token,
+                   "-e", "keypad", "yes" if keypad else "no", APP]
             proc = sp.Popen(cmd, stdout=sp.PIPE, stderr=sp.PIPE)
             if not select.select([server], [], [], 6)[0]:
                 raise RuntimeError("Receiver not available. Check the installed Songsearch APK.")
@@ -116,6 +117,11 @@ def receiver():
                 with conn.makefile("rb") as reader:
                     if reader.read(len(expected)) != expected:
                         raise RuntimeError("Unexpected receiver")
+                    if keypad:
+                        if reader.readline() != b"PINPAD\n":
+                            raise RuntimeError("Couldn't confirm the M31 PIN pad; no PIN sent")
+                        yield conn
+                        return
                     conn.sendall(bytes(FRAME))
                     if reader.read(1) != b"\1":
                         raise RuntimeError("AudioTrack did not start")
@@ -180,24 +186,55 @@ def pump(conn, read, clip, prefix, stop):
         stop.wait(max(0, deadline - time.monotonic()))
 
 
-def preflight():
+def unlock_once():
+    if SERIAL != "RZ8N70RKM0T":
+        raise RuntimeError("Auto-unlock is only configured for the M31")
+    secret = sp.run(["secret-tool", "lookup", "application", "songsearch", "device", SERIAL],
+                    stdout=sp.PIPE, stderr=sp.DEVNULL, timeout=12)
+    pin = secret.stdout.rstrip(b"\r\n")
+    if secret.returncode or not re.fullmatch(rb"[0-9]{4,16}", pin):
+        raise RuntimeError("No valid M31 PIN in the desktop keyring")
+    shell("wm", "dismiss-keyguard")
+    with receiver(keypad=True) as conn:
+        conn.sendall(bytes([len(pin)]) + pin)
+        conn.recv(1)  # Wait for the one-shot helper to close.
+    if "showing=false" not in shell("dumpsys window policy"):
+        raise RuntimeError("M31 still locked; not retrying")
+
+
+@contextlib.contextmanager
+def phone(auto_unlock):
     if adb("get-state", timeout=3) != "device":
         raise RuntimeError("M31 not online")
     if SERIAL == "RZ8N70RKM0T" and shell("getprop ro.product.model") != "SM-M315F":
         raise RuntimeError("Expected Samsung SM-M315F")
     policy = shell("dumpsys window policy")
-    if "showing=true" in policy or "INTERACTIVE_STATE_SLEEP" in policy:
-        shell("input", "keyevent", "KEYCODE_WAKEUP")
-        print("Unlock the M31…", file=sys.stderr)
-        for _ in range(25):
-            if "showing=false" in shell("dumpsys window policy"):
-                break
-            time.sleep(1)
-        else:
-            raise RuntimeError("M31 is locked")
+    locked = "showing=true" in policy
+    asleep = "INTERACTIVE_STATE_SLEEP" in policy
     audio = shell("dumpsys audio | grep -A8 'STREAM_MUSIC:' | head -9")
     if re.search(r"Muted(?: Internally)?: true|streamVolume:\s*0\b", audio):
         raise RuntimeError("Unmute the M31 and raise its media volume")
+    try:
+        if asleep:
+            shell("input", "keyevent", "KEYCODE_WAKEUP")
+        if locked and auto_unlock:
+            status("Unlocking M31…")
+            unlock_once()
+        elif locked or asleep:
+            print("Unlock the M31…", file=sys.stderr)
+            for _ in range(25):
+                if "showing=false" in shell("dumpsys window policy"):
+                    break
+                time.sleep(1)
+            else:
+                raise RuntimeError("M31 is locked")
+        yield
+    finally:
+        if auto_unlock and (locked or asleep):
+            try:
+                shell("input", "keyevent", "KEYCODE_SLEEP", timeout=3)
+            except (OSError, RuntimeError, sp.TimeoutExpired):
+                print("songsearch: check the M31 — couldn't put it to sleep", file=sys.stderr)
 
 
 def activities():
@@ -359,8 +396,6 @@ def recognize(reader, sender, before):
 
 
 def search(clip):
-    status("Checking M31…")
-    preflight()
     prefix = b""
     if not clip:
         with contextlib.suppress(TimeoutError):
@@ -427,6 +462,8 @@ def main():
     parser = argparse.ArgumentParser(description="Identify Fedora audio on the USB-connected M31")
     parser.add_argument("--art", action="store_true",
                         help="look up cover art on Apple Music for the desktop notification")
+    parser.add_argument("--unlock", action="store_true",
+                        help="use the M31 PIN from the desktop keyring once, then restore sleep")
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--last", type=int, choices=range(1, 16), metavar="SECONDS",
                        help="identify the previous 1–15 seconds from the running buffer")
@@ -455,7 +492,9 @@ def main():
             raise RuntimeError("Another song search is running")
         clip = recent(args.last) if args.last else None
         try:
-            result = search(clip)
+            status("Checking M31…")
+            with phone(args.unlock):
+                result = search(clip)
         finally:
             status()
         print(result, flush=True)
