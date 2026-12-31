@@ -201,8 +201,12 @@ def unlock_once():
     with receiver(keypad=True) as conn:
         conn.sendall(bytes([len(pin)]) + pin)
         conn.recv(1)  # Wait for the one-shot helper to close.
-    if "showing=false" not in shell("dumpsys window policy"):
-        raise RuntimeError("M31 still locked; not retrying")
+    # Keyguard dismissal can finish after the helper exits. Never resubmit.
+    for _ in range(8):
+        if "showing=false" in shell("dumpsys window policy"):
+            return
+        time.sleep(.2)
+    raise RuntimeError("M31 still locked; not retrying")
 
 
 @contextlib.contextmanager
