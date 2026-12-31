@@ -20,7 +20,7 @@ class SearchTests(unittest.TestCase):
         shell = Mock(side_effect=["SM-M315F", "showing=true\ninteractiveState=INTERACTIVE_STATE_SLEEP",
                                   "streamVolume:4", "", ""])
         unlock = Mock()
-        with patch.dict(phone.__globals__, shell=shell, adb=Mock(return_value="device"),
+        with patch.dict(phone.__wrapped__.__globals__, shell=shell, adb=Mock(return_value="device"),
                         unlock_once=unlock, SERIAL="RZ8N70RKM0T"):
             with self.assertRaises(KeyboardInterrupt), phone(True):
                 raise KeyboardInterrupt
@@ -31,7 +31,7 @@ class SearchTests(unittest.TestCase):
         phone = cli["phone"]
         shell = Mock(side_effect=["SM-M315F", "showing=false", "streamVolume:4"])
         unlock = Mock()
-        with patch.dict(phone.__globals__, shell=shell, adb=Mock(return_value="device"),
+        with patch.dict(phone.__wrapped__.__globals__, shell=shell, adb=Mock(return_value="device"),
                         unlock_once=unlock, SERIAL="RZ8N70RKM0T"), phone(True):
             pass
         unlock.assert_not_called()
