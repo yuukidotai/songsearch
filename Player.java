@@ -24,7 +24,7 @@ public final class Player extends Instrumentation {
     }
 
     private void collect(AccessibilityNodeInfo node, JSONObject state, JSONArray lines,
-                         int depth) throws JSONException {
+                         int depth, OutputStream out) throws JSONException, IOException {
         if (node == null || depth > 45 || lines.length() >= 110) return;
         String id = node.getViewIdResourceName();
         if (id != null && id.contains("account")) return;
@@ -39,11 +39,18 @@ public final class Player extends Instrumentation {
                     state.put("history", true);
                 } else if (!state.has("history")) {
                     lines.put(value);
+                    // Deliver likely song cards before walking the rest of a large web page.
+                    if (state.has("query") && !state.has("preview") &&
+                            (value.startsWith("Song by ") || value.contains(" - Song with Lyrics by "))) {
+                        state.put("preview", true).put("lines", lines);
+                        out.write((state.toString() + "\n").getBytes(StandardCharsets.UTF_8));
+                    }
                 }
             }
         }
-        for (int i = 0; i < node.getChildCount() && !state.has("history"); i++) {
-            collect(node.getChild(i), state, lines, depth + 1);
+        for (int i = 0; i < node.getChildCount() && lines.length() < 110
+                && !state.has("history"); i++) {
+            collect(node.getChild(i), state, lines, depth + 1, out);
         }
     }
 
@@ -55,7 +62,8 @@ public final class Player extends Instrumentation {
                 JSONArray lines = new JSONArray();
                 AccessibilityNodeInfo root = ui.getRootInActiveWindow();
                 if (root != null && GOOGLE.equals(String.valueOf(root.getPackageName()))) {
-                    collect(root, state, lines, 0);
+                    collect(root, state, lines, 0, out);
+                    state.remove("preview");
                     state.put("lines", lines);
                 }
                 out.write((state.toString() + "\n").getBytes(StandardCharsets.UTF_8));
@@ -88,9 +96,10 @@ public final class Player extends Instrumentation {
                 && node.performAction(AccessibilityNodeInfo.ACTION_CLICK);
     }
 
-    private void keypad(Socket socket, DataInputStream in, OutputStream out) throws IOException {
+    private boolean keypad(Socket socket, DataInputStream in, OutputStream out) throws IOException {
         UiAutomation ui = getUiAutomation(UiAutomation.FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES);
         AccessibilityServiceInfo info = ui.getServiceInfo();
+        int originalFlags = info.flags;
         info.flags |= AccessibilityServiceInfo.FLAG_INCLUDE_NOT_IMPORTANT_VIEWS
                 | AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS;
         ui.setServiceInfo(info);
@@ -100,31 +109,34 @@ public final class Player extends Instrumentation {
             // Still require a visible, empty PIN pad before accepting anything.
         }
         AccessibilityNodeInfo view = pad(ui);
-        if (view == null) { out.write('V'); return; }
+        if (view == null) { out.write('V'); return false; }
         AccessibilityNodeInfo entry = find(view, "pinEntry");
         if (entry == null || !entry.isPassword() || !android.text.TextUtils.isEmpty(entry.getText())) {
             out.write('E');
-            return;
+            return false;
         }
-        if (find(view, "key_enter_text") == null) { out.write('K'); return; }
+        if (find(view, "key_enter_text") == null) { out.write('K'); return false; }
         for (int i = 0; i < 10; i++) {
             AccessibilityNodeInfo key = find(view, "key" + i);
-            if (key == null || !key.isClickable()) { out.write('D'); return; }
+            if (key == null || !key.isClickable()) { out.write('D'); return false; }
         }
         out.write("PINPAD\n".getBytes(StandardCharsets.US_ASCII));
         int size = in.readUnsignedByte();
-        if (size < 4 || size > 16) return;
+        if (size < 4 || size > 16) return false;
         byte[] digits = new byte[size];
         try {
             in.readFully(digits);
-            for (byte d : digits) if (d < '0' || d > '9') return;
+            for (byte d : digits) if (d < '0' || d > '9') return false;
             for (byte d : digits) {
-                if (socket.isClosed() || !click(find(pad(ui), "key" + (char)d))) return;
+                if (socket.isClosed() || !click(find(pad(ui), "key" + (char)d))) return false;
             }
-            // A bound node cannot deliver Enter to a newly foregrounded app.
+            // Auto-confirm may already have dismissed the pad. Check lock state, not click success.
             click(find(pad(ui), "key_enter_text"));
+            return true;
         } finally {
             Arrays.fill(digits, (byte)0);
+            info.flags = originalFlags;
+            ui.setServiceInfo(info);
         }
     }
 
@@ -138,12 +150,16 @@ public final class Player extends Instrumentation {
             OutputStream out = socket.getOutputStream();
             out.write((token + "\n").getBytes(StandardCharsets.US_ASCII));
             DataInputStream in = new DataInputStream(socket.getInputStream());
-            if ("yes".equals(args.getString("keypad"))) {
-                keypad(socket, in, out);
-                return;
+            boolean unlocking = "yes".equals(args.getString("keypad"));
+            if (unlocking) {
+                if (!keypad(socket, in, out) || !"yes".equals(args.getString("reuse"))) return;
+                // Ready for the desktop's silent frame, not proof of unlock.
+                out.write(1);
             }
             byte[] chunk = new byte[3840]; // 20 ms signed little-endian stereo
             in.readFully(chunk);
+            if (unlocking && getTargetContext().getSystemService(KeyguardManager.class).isDeviceLocked())
+                return;
             track = new AudioTrack.Builder()
                 .setAudioAttributes(new AudioAttributes.Builder()
                     .setUsage(AudioAttributes.USAGE_MEDIA)

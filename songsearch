@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import argparse
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 import contextlib
 import fcntl
 import hashlib
@@ -18,10 +19,11 @@ import subprocess as sp
 import sys
 import threading
 import time
+import unicodedata
 from urllib.parse import urlencode
 from urllib.request import urlopen
 
-SERIAL = os.getenv("SONGSEARCH_DEVICE", "RZ8N70RKM0T")
+SERIAL = None
 APP = "in.petalbit.songsearch/.Player"
 GOOGLE = "com.google.android.googlequicksearchbox"
 ROOT = Path(os.environ["XDG_RUNTIME_DIR"]) / "songsearch"
@@ -36,6 +38,44 @@ def run(*cmd, timeout=8):
     if result.returncode or text.startswith("Error:"):
         raise RuntimeError(result.stderr.decode(errors="replace").strip() or text or f"{cmd[0]} failed")
     return text
+
+
+def devices():
+    result = {}
+    for line in run("adb", "devices", "-l").splitlines():
+        fields = line.split()
+        if len(fields) < 2 or line.startswith(("List of devices", "*")):
+            continue
+        model = next((f[6:] for f in fields[2:] if f.startswith("model:")), "")
+        result[fields[0]] = (fields[1], model)
+    return result
+
+
+def select_device(target):
+    if target is not None and not target.strip():
+        raise RuntimeError("Empty device selector; check your -s argument")
+    found = devices()
+    if target:
+        state = found.get(target, ("not connected", ""))[0]
+        if state != "device" and state != "unauthorized" and re.fullmatch(
+                r"(?:[\w.-]+|\[[\da-fA-F:%.]+\]):\d{1,5}", target):
+            status(f"Connecting to {target}…")
+            reply = run("adb", "connect", target, timeout=35)
+            # adb connect can exit successfully even when the connection failed.
+            state = devices().get(target, (reply, ""))[0]
+        if state != "device":
+            raise RuntimeError(f"{target}: {state}")
+        return target
+    online = [s for s, (state, _) in found.items() if state == "device"]
+    if not online:
+        detail = ", ".join(f"{s}: {state}" for s, (state, _) in found.items())
+        raise RuntimeError("No online ADB devices. Connect USB or use -s IP:PORT."
+                           + (f" ({detail})" if detail else ""))
+    if len(online) > 1:
+        choices = "\n".join(f"  songsearch -s {s}" + (f"  # {found[s][1]}" if found[s][1] else "")
+                            for s in online)
+        raise RuntimeError("Multiple ADB devices. Choose one with -s:\n" + choices)
+    return online[0]
 
 
 def adb(*args, timeout=8):
@@ -107,7 +147,7 @@ def receiver(keypad=False):
         try:
             cmd = ["adb", "-s", SERIAL, "shell", "am", "instrument", "-w",
                    "-e", "port", port, "-e", "token", token,
-                   "-e", "keypad", "yes" if keypad else "no", APP]
+                   "-e", "keypad", "yes" if keypad else "no", "-e", "reuse", "yes", APP]
             proc = sp.Popen(cmd, stdout=sp.PIPE, stderr=sp.PIPE)
             if not select.select([server], [], [], 6)[0]:
                 raise RuntimeError("Receiver not available. Check the installed Songsearch APK.")
@@ -122,12 +162,9 @@ def receiver(keypad=False):
                         if reply != b"PINPAD\n":
                             what = {b"V": "lock screen", b"E": "empty PIN field", b"K": "OK button",
                                     b"D": "digit buttons"}.get(reply, "PIN pad")
-                            raise RuntimeError(f"Couldn't confirm M31 {what}; no PIN sent")
-                        yield conn
-                        return
-                    conn.sendall(bytes(FRAME))
-                    if reader.read(1) != b"\1":
-                        raise RuntimeError("AudioTrack did not start")
+                            raise RuntimeError(f"Couldn't confirm {what} on {SERIAL}; no PIN sent")
+                    else:
+                        start_audio(conn, reader)
                     yield conn, reader
         finally:
             if proc:
@@ -140,6 +177,12 @@ def receiver(keypad=False):
                     proc.communicate()
             with contextlib.suppress(Exception):
                 adb("reverse", "--remove", "tcp:" + port, timeout=2)
+
+
+def start_audio(conn, reader):
+    conn.sendall(bytes(FRAME))
+    if reader.read(1) != b"\1":
+        raise RuntimeError("AudioTrack did not start")
 
 
 @contextlib.contextmanager
@@ -189,59 +232,76 @@ def pump(conn, read, clip, prefix, stop):
         stop.wait(max(0, deadline - time.monotonic()))
 
 
+@contextlib.contextmanager
 def unlock_once():
-    if SERIAL != "RZ8N70RKM0T":
-        raise RuntimeError("Auto-unlock is only configured for the M31")
-    secret = sp.run(["secret-tool", "lookup", "application", "songsearch", "device", SERIAL],
+    # Only share the USB keyring entry with the explicitly configured network alias.
+    device = SERIAL
+    if SERIAL == os.getenv("M31I") and os.getenv("M31"):
+        device = os.environ["M31"]
+        if shell("getprop ro.serialno") != device:
+            raise RuntimeError("Network device does not match $M31; no PIN sent")
+    secret = sp.run(["secret-tool", "lookup", "application", "songsearch", "device", device],
                     stdout=sp.PIPE, stderr=sp.DEVNULL, timeout=12)
     pin = secret.stdout.rstrip(b"\r\n")
     if secret.returncode or not re.fullmatch(rb"[0-9]{4,16}", pin):
-        raise RuntimeError("No valid M31 PIN in the desktop keyring")
+        raise RuntimeError(f"No valid PIN for {device} in the desktop keyring")
     shell("wm", "dismiss-keyguard")
-    with receiver(keypad=True) as conn:
+    with receiver(keypad=True) as (conn, reader):
         conn.sendall(bytes([len(pin)]) + pin)
-        conn.recv(1)  # Wait for the one-shot helper to close.
-    # Keyguard dismissal can finish after the helper exits. Never resubmit.
-    for _ in range(8):
-        if "showing=false" in shell("dumpsys window policy"):
+        del pin, secret
+        reply = reader.read(1)
+        # Acknowledgement means the helper finished typing, not that Android unlocked.
+        for _ in range(8):
+            if "showing=false" in shell("dumpsys window policy"):
+                break
+            time.sleep(.2)
+        else:
+            raise RuntimeError(f"{SERIAL} still locked; not retrying")
+        if reply == b"\1":
+            status("Starting ADB audio…")
+            start_audio(conn, reader)
+            yield conn, reader
             return
-        time.sleep(.2)
-    raise RuntimeError("M31 still locked; not retrying")
+        if reply:
+            raise RuntimeError("Unexpected keypad response")
+    # Older receivers close the keypad session and need a separate audio launch.
+    yield None
 
 
 @contextlib.contextmanager
 def phone(auto_unlock):
-    if adb("get-state", timeout=3) != "device":
-        raise RuntimeError("M31 not online")
-    if SERIAL == "RZ8N70RKM0T" and shell("getprop ro.product.model") != "SM-M315F":
-        raise RuntimeError("Expected Samsung SM-M315F")
-    policy = shell("dumpsys window policy")
-    locked = "showing=true" in policy
-    asleep = "INTERACTIVE_STATE_SLEEP" in policy
-    audio = shell("dumpsys audio | grep -A8 'STREAM_MUSIC:' | head -9")
-    if re.search(r"Muted(?: Internally)?: true|streamVolume:\s*0\b", audio):
-        raise RuntimeError("Unmute the M31 and raise its media volume")
+    # One ADB round trip for all three checks, especially over Wi-Fi.
+    checks = shell("pm list instrumentation; dumpsys window policy | grep -E 'showing=|interactiveState='; "
+                   "dumpsys audio | grep -A8 'STREAM_MUSIC:' | head -9")
+    if f"instrumentation:{APP} " not in checks:
+        raise RuntimeError(f"Songsearch receiver not installed on {SERIAL}")
+    locked = "showing=true" in checks
+    asleep = "INTERACTIVE_STATE_SLEEP" in checks
+    if re.search(r"Muted(?: Internally)?: true|streamVolume:\s*0\b", checks):
+        raise RuntimeError(f"Unmute {SERIAL} and raise its media volume")
     try:
         if asleep:
             shell("input", "keyevent", "KEYCODE_WAKEUP")
         if locked and auto_unlock:
-            status("Unlocking M31…")
-            unlock_once()
+            status(f"Unlocking {SERIAL}…")
+            with unlock_once() as audio:
+                yield audio
+            return
         elif locked or asleep:
-            print("Unlock the M31…", file=sys.stderr)
+            print(f"Unlock {SERIAL}…", file=sys.stderr)
             for _ in range(25):
                 if "showing=false" in shell("dumpsys window policy"):
                     break
                 time.sleep(1)
             else:
-                raise RuntimeError("M31 is locked")
+                raise RuntimeError(f"{SERIAL} is locked")
         yield
     finally:
         if auto_unlock and (locked or asleep):
             try:
                 shell("input", "keyevent", "KEYCODE_SLEEP", timeout=3)
             except (OSError, RuntimeError, sp.TimeoutExpired):
-                print("songsearch: check the M31 — couldn't put it to sleep", file=sys.stderr)
+                print(f"songsearch: check {SERIAL} — couldn't put it to sleep", file=sys.stderr)
 
 
 def activities():
@@ -272,14 +332,24 @@ def clean(s):
     return " ".join(s.replace("\u200b", "").split())
 
 
+def key(text):
+    return re.sub(r"[\W_]+", "", unicodedata.normalize("NFKC", text).casefold())
+
+
+def artist_key(text):
+    return key(re.sub(r"\s+(?:and|&)\s+", " ", text, flags=re.I))
+
+
 def label(artist, title):
     artist, title = clean(artist), clean(title)
-    title = re.sub(r"^" + re.escape(artist) + r"(?:\s*[-–—:|]\s*|\s+)", "", title, flags=re.I)
-    title = re.sub(r"\s+[-–—|]\s*" + re.escape(artist) + r"$", "", title, flags=re.I)
+    credit = r"\s*(?:&|\band\b)\s*".join(re.escape(s) for s in re.split(r"\s+(?:and|&)\s+", artist, flags=re.I))
+    title = re.sub(r"^" + credit + r"(?:\s*[-–—:|]\s*|\s+)", "", title, flags=re.I)
+    title = re.sub(r"\s+[-–—|]\s*" + credit + r"(?:\s+(Vocals Only))?$",
+                   lambda m: f" ({m[1]})" if m[1] else "", title, flags=re.I)
     return f"{artist} — {title}" if artist and title else title or artist
 
 
-def metadata(lines):
+def metadata(lines, query):
     for i, line in enumerate(lines):
         m = re.match(r"^Song by (.+?)(?:\s*[‧•·]\s*.*)?$", line, re.I)
         if m and i:
@@ -293,10 +363,20 @@ def metadata(lines):
                 title = lines[start]
                 if title not in ("Videos", "Overview") and len(title) < 100:
                     return label(lines[i+1], title)
+    for i, line in enumerate(lines):
+        # Android exposes the combined link before the individual text nodes.
+        if line.startswith("Apple Music https://music.apple.com "):
+            line = line.removeprefix("Apple Music https://music.apple.com ")
+        elif "Apple Music" not in lines[max(0, i-4):i]:
+            continue
+        m = re.fullmatch(r"(.+?)\s+[-–—]\s+Song(?: with Lyrics)? by (.+?)(?: on Apple Music)?", line, re.I)
+        if m and key(m[1]) and key(m[2]) and key(query) in (key(m[2]+m[1]), key(m[1]+m[2])):
+            return label(m[2], m[1])
 
 
 def video_title(lines, query):
     # Cards may expose [title, YouTube, channel] or [title, YouTube · channel].
+    best, best_score = None, 0
     for i, line in enumerate(lines):
         if not i or not re.match(r"^YouTube(?:$|\s*[·‧•])", line, re.I):
             continue
@@ -306,14 +386,22 @@ def video_title(lines, query):
             continue
         credit = re.split(r"[·‧•]", line)
         artist = credit[1] if len(credit) > 1 else (lines[i+1] if i+1 < len(lines) else "")
+        topic = artist.strip().endswith(" - Topic")
         artist = artist.strip().removesuffix(" - Topic")
+        title = re.sub(r"\s+(?:#[^\s]+\s*)+$", "", title)
+        title = re.sub(r"\s*[\[(【](?:official (?:music )?video|official audio|MV)[\])】]$", "", title, flags=re.I)
         parts = re.split(r"\s+[-–—]\s+", title, maxsplit=1)
         if len(parts) == 2 and query.casefold().startswith(parts[1].casefold() + " "):
-            return label(parts[1], parts[0])
-        if len(parts) == 2 and query.casefold().startswith(parts[0].casefold() + " "):
-            return label(parts[0], parts[1])
-        if artist and query.casefold().startswith(artist.casefold() + " "):
-            return label(artist, title)
+            artist, title = parts[1], parts[0]
+        elif len(parts) == 2 and query.casefold().startswith(parts[0].casefold() + " "):
+            artist, title = parts
+        elif not artist or not query.casefold().startswith(artist.casefold() + " "):
+            continue
+        candidate = label(artist, title)
+        score = 1 + topic + 2 * (key(candidate) == key(query))
+        if score > best_score:
+            best, best_score = candidate, score
+    return best
 
 
 def sheet(lines):
@@ -340,7 +428,7 @@ def sheet(lines):
         raise RuntimeError("no match")
 
 
-def recognize(reader, sender, before):
+def recognize(reader, sender, before, evidence=None):
     deadline = time.monotonic() + 34
     launch_deadline = time.monotonic() + 6
     task = None
@@ -348,12 +436,18 @@ def recognize(reader, sender, before):
     result_id = fallback = video = None
     while time.monotonic() < deadline:
         if not sender.is_alive():
-            raise RuntimeError("USB audio stream ended early")
+            raise RuntimeError("ADB audio stream ended early")
         packet = reader.readline()
         if not packet:
             raise RuntimeError("Android receiver disconnected")
         ui = json.loads(packet)
         lines = [clean(x) for x in ui.get("lines", []) if x.strip()]
+        # Listening progress is not a result; don't query ActivityManager for each heartbeat.
+        progress = next((x for x in lines if x.startswith(("Listening", "Keep going", "Almost there"))), None)
+        if (task and progress and not ui.get("query") and "View recent song searches" in lines
+                and not any(re.search(r"no matched song|try again|%\s*match", x, re.I) for x in lines)):
+            status(progress)
+            continue
         try:
             current, _, searches = activities()
         except sp.TimeoutExpired:
@@ -368,9 +462,8 @@ def recognize(reader, sender, before):
             task = tid
             interrupted = 0
             sheet(lines)
-            for line in lines:
-                if line.startswith(("Listening", "Keep going", "Almost there")):
-                    status(line)
+            if progress:
+                status(progress)
             continue
         if not task:
             continue
@@ -390,10 +483,18 @@ def recognize(reader, sender, before):
         if query:
             if fallback != query:
                 video = None
-            match = metadata(lines)
+            if evidence is not None:
+                evidence[:] = lines
+            match = metadata(lines, query)
             if match:
                 return match
-            video = video_title(lines, query) or video
+            if not ui.get("preview"):
+                video = video_title(lines, query) or video
+                if video and key(video) == key(query):
+                    return video
+                # Loaded result cards don't need the full skeleton-page grace period.
+                if video or ("Search Results" in lines and len(lines) >= 20):
+                    ready_by = min(ready_by, time.monotonic() + .45)
             fallback = query
         if time.monotonic() >= ready_by:
             if fallback:
@@ -402,15 +503,17 @@ def recognize(reader, sender, before):
     raise RuntimeError("Song Search timed out")
 
 
-def search(clip):
+def search(clip, on_match=None, audio=None):
     prefix = b""
     if not clip:
         with contextlib.suppress(TimeoutError):
             prefix = recent(2, optional=True)
         if prefix and max(map(abs, memoryview(prefix).cast("h"))) <= 8:
             prefix = b""
-    status("Starting USB audio…")
-    with capture(clip) as read, receiver() as (conn, reader):
+    if audio is None:
+        status("Starting ADB audio…")
+    session = receiver() if audio is None else contextlib.nullcontext(audio)
+    with capture(clip) as read, session as (conn, reader):
         reader.readline()  # Discard the pre-launch UI snapshot.
         initial, before, _ = activities()
         if initial:
@@ -423,7 +526,12 @@ def search(clip):
             launch = shell("am", "start", "-a", GOOGLE + ".MUSIC_SEARCH")
             if "Error:" in launch or "Exception" in launch:
                 raise RuntimeError("Google Song Search failed to launch")
-            return recognize(reader, sender, before)
+            evidence = []
+            result = recognize(reader, sender, before, evidence)
+            stop.set()
+            if on_match:
+                on_match(result, evidence)
+            return result
         finally:
             stop.set()
             with contextlib.suppress(OSError):
@@ -435,10 +543,7 @@ def search(clip):
                     shell("input", "keyevent", "KEYCODE_HOME", timeout=2)
 
 
-def artwork(result):
-    def key(text):
-        return re.sub(r"[\W_]+", "", text.casefold())
-
+def artwork(result, evidence=()):
     artist, _, title = result.partition(" — ")
     path = ROOT / (hashlib.sha256(result.encode()).hexdigest() + ".jpg")
     if path.is_file():
@@ -446,12 +551,20 @@ def artwork(result):
     query = urlencode({"term": result.replace(" — ", " "), "entity": "song", "limit": 5})
     with urlopen("https://itunes.apple.com/search?" + query, timeout=3) as resp:
         records = json.load(resp)["results"]
+    # Prefer an exact artist. Only accept an alias when the same result card
+    # independently credits the catalog name alongside this exact track.
+    records.sort(key=lambda item: artist_key(item.get("artistName", "")) != artist_key(artist))
     for item in records:
         who, track = item.get("artistName", ""), item.get("trackName", "")
         if not who or not track:
             continue
         if title:
-            if (key(who), key(track)) != (key(artist), key(title)):
+            if not key(track) or key(track) != key(title):
+                continue
+            if artist_key(who) != artist_key(artist) and not (
+                len(key(who)) >= 4 and len(key(title)) >= 5 and
+                any(key(who + track) in key(line) for line in evidence)
+            ):
                 continue
         elif key(who + track) != key(result):
             continue
@@ -465,12 +578,30 @@ def artwork(result):
             return path
 
 
+def notify(result, evidence, use_art):
+    cmd = ["notify-send", "--app-name=Song Search"]
+    if use_art:
+        cover = None
+        with contextlib.suppress(OSError, ValueError, KeyError, TypeError):
+            cover = artwork(result, evidence)
+        if cover:
+            cmd.extend(["--icon", str(cover)])
+        else:
+            print("songsearch: cover unavailable", file=sys.stderr)
+    with contextlib.suppress(OSError, sp.TimeoutExpired):
+        sp.run([*cmd, "--", "Song Search", html.escape(result, quote=False)], timeout=3)
+
+
 def main():
-    parser = argparse.ArgumentParser(description="Identify Fedora audio on the USB-connected M31")
+    global SERIAL
+    parser = argparse.ArgumentParser(description="Identify desktop audio using an Android device over ADB")
+    parser.add_argument("-s", "--serial", metavar="SERIAL|IP:PORT",
+                        default=os.getenv("SONGSEARCH_DEVICE") or None,
+                        help="ADB target (default: $SONGSEARCH_DEVICE or the only online device)")
     parser.add_argument("--art", action="store_true",
                         help="look up cover art on Apple Music for the desktop notification")
     parser.add_argument("--unlock", action="store_true",
-                        help="use the M31 PIN from the desktop keyring once, then restore sleep")
+                        help="use the selected device's keyring PIN once, then restore sleep")
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--last", type=int, choices=range(1, 16), metavar="SECONDS",
                        help="identify the previous 1–15 seconds from the running buffer")
@@ -498,24 +629,20 @@ def main():
         except BlockingIOError:
             raise RuntimeError("Another song search is running")
         clip = recent(args.last) if args.last else None
-        try:
-            status("Checking M31…")
-            with phone(args.unlock):
-                result = search(clip)
-        finally:
-            status()
-        print(result, flush=True)
-        notify = ["notify-send"]
-        if args.art:
-            cover = None
-            with contextlib.suppress(OSError, ValueError, KeyError, TypeError):
-                cover = artwork(result)
-            if cover:
-                notify.extend(["--icon", str(cover)])
-            else:
-                print("songsearch: cover unavailable", file=sys.stderr)
-        with contextlib.suppress(OSError, sp.TimeoutExpired):
-            sp.run([*notify, "--", "Song Search", html.escape(result, quote=False)], timeout=3)
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            def report(result, evidence):
+                # Overlap network/notification work with Android teardown.
+                status()
+                print(result, flush=True)
+                worker.submit(notify, result, evidence, args.art)
+
+            try:
+                SERIAL = select_device(args.serial)
+                status(f"Checking {SERIAL}…")
+                with phone(args.unlock) as audio:
+                    search(clip, report, audio)
+            finally:
+                status()
 
 
 if __name__ == "__main__":
